@@ -1,0 +1,94 @@
+<DATAFILE>
+
+[FILEINFO]
+file={path='../../../../../../../../Data_IAV Model/FLU_ALL_un_censored.csv'}
+delimiter = comma
+header={ID, Time, Viral_Titer, censored, cat_strain, cat_control}
+
+[CONTENT]
+ID = {use=identifier}
+Time = {use=time}
+Viral_Titer = {use=observation, type=continuous}
+censored = {use=censored}
+cat_strain = {use=covariate, type=categorical}
+cat_control = {use=covariate, type=categorical}
+
+<MODEL>
+
+[COVARIATE]
+input = {cat_control, cat_strain}
+
+cat_control = {type=categorical, categories={'0', '1'}}
+cat_strain = {type=categorical, categories={'0', '1'}}
+
+[INDIVIDUAL]
+input = {c_pop, delta_pop, log10beta_pop, E0_pop, omega_E0, k_pop, r_pop, log10p_pop, omega_log10p, theta_pop, omega_theta, gamma_pop, log10eta_pop, omega_log10eta, log10phi_pop, omega_log10phi, omega_r, h_pop, cat_control, beta_r_cat_control_1, beta_E0_cat_control_1}
+
+cat_control = {type=categorical, categories={'0', '1'}}
+
+DEFINITION:
+c = {distribution=logitNormal, max=18, typical=c_pop, no-variability}
+delta = {distribution=logitNormal, min=1, max=10, typical=delta_pop, no-variability}
+log10beta = {distribution=normal, typical=log10beta_pop, no-variability}
+E0 = {distribution=logitNormal, min=1, max=10000, typical=E0_pop, covariate=cat_control, coefficient={0, beta_E0_cat_control_1}, sd=omega_E0}
+k = {distribution=logitNormal, max=10, typical=k_pop, no-variability}
+r = {distribution=logitNormal, min=1, max=92564, typical=r_pop, covariate=cat_control, coefficient={0, beta_r_cat_control_1}, sd=omega_r}
+log10p = {distribution=logitNormal, min=-2.05162, max=3, typical=log10p_pop, sd=omega_log10p}
+theta = {distribution=logNormal, typical=theta_pop, sd=omega_theta}
+gamma = {distribution=logitNormal, min=1, max=6.5, typical=gamma_pop, no-variability}
+log10eta = {distribution=normal, typical=log10eta_pop, sd=omega_log10eta}
+log10phi = {distribution=normal, typical=log10phi_pop, sd=omega_log10phi}
+h = {distribution=logNormal, typical=h_pop, no-variability}
+
+[LONGITUDINAL]
+input = {a}
+
+file = '../../../../../../Models/model4a_shifted_Hill.txt'
+
+DEFINITION:
+Viral_Titer = {distribution=normal, prediction=log10V, errorModel=constant(a)}
+
+<FIT>
+data = 'Viral_Titer'
+model = Viral_Titer
+
+<PARAMETER>
+E0_pop = {value=88.529044, method=MLE}
+a = {value=1, method=MLE}
+beta_E0_cat_control_1 = {value=0, method=MLE}
+beta_r_cat_control_1 = {value=0, method=MLE}
+c_pop = {value=15, method=FIXED}
+delta_pop = {value=1.04, method=FIXED}
+gamma_pop = {value=6.41, method=FIXED}
+h_pop = {value=8, method=FIXED}
+k_pop = {value=0.01, method=FIXED}
+log10beta_pop = {value=-6.3077664, method=FIXED}
+log10eta_pop = {value=-0.02987718, method=MLE}
+log10p_pop = {value=0.6977658, method=MLE}
+log10phi_pop = {value=-5.7992969, method=MLE}
+omega_E0 = {value=1, method=MLE}
+omega_log10eta = {value=1, method=MLE}
+omega_log10p = {value=1, method=MLE}
+omega_log10phi = {value=1, method=MLE}
+omega_r = {value=1, method=MLE}
+omega_theta = {value=1, method=MLE}
+r_pop = {value=237.79644, method=MLE}
+theta_pop = {value=2.903973, method=MLE}
+
+<MONOLIX>
+
+[TASKS]
+populationParameters()
+individualParameters(method = conditionalMean)
+fim(method = StochasticApproximation)
+logLikelihood(method = ImportanceSampling)
+
+[PLOTS]
+run = false
+plots = {indfits = {selected = true}, parameterdistribution = {selected = true}, obspred = {selected = true}, covariancemodeldiagnosis = {selected = true}, covariatemodeldiagnosis = {selected = true}, vpc = {selected = true}, residualsscatter = {selected = true}, residualsdistribution = {selected = true}, randomeffects = {selected = true}, saemresults = {selected = true}}
+
+[SETTINGS]
+GLOBAL:
+seed = 2066151249
+exportpath = 'Assessment_001_RunRBE'
+
