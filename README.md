@@ -11,7 +11,7 @@ This repository contains supporting files for the results reported in the manusc
 # Data Cleaning
 Provided in the `data` folder consists of the following:
 -  Data Folder: Data analyzed in this work was previously digitized by Hooker & Ganusov 2021. The processed data consists of `n=44` volunteers and the processed data of `n=39` treated volunteers from the original digitized data.
--  Figures Folder: This folder consists of R scripts and Python notebooks used to create all figures in the main text and supplementary figures.
+-  Figures Folder: This folder consists of R markdown and Python notebooks used to create all figures in the main text and supplementary figures.
 -  Monolix Files: This folder consists of the Monolix `.mlxtran` files of the estimated individual and population parameter values of the best-fit viral dynamics model (corresponding to Model4b in the main text) and the best-fit of the treatment model (Oselt_effiacy). 
 
 
