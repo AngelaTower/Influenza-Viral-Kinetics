@@ -1,0 +1,1703 @@
+---
+title: "Influenza Manuscript_Supplementary Figures 5 and 10"
+author: "Angela Tower"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+---
+R-Markdown File Name: 7_Flu_SuppFigure5_Figure10.Rmd
+
+Fits of the target-cell-limited ODE model with oseltamivir treatment incorporated
+The generated plot yields each volunteer's viral load time series with drug clearance rate fixed kcl=2.079
+Uses the estimated model parameters from Monolix to simulate the model and generate the plots. 
+
+Figures of the Influenza manuscript: 
+Supplementary Figure 5: Individual fits to oseltamivir treated human challenge participant data.
+
+Supplementary Figure 10: Boxplots of the estimated viral kinetic parameters between placebo and oseltamivir treatment arm.
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+### Setting up
+
+```{r setup}
+## Start with a clear workspace
+rm(list = ls())
+```
+
+### Load in the libraries
+```{r libraries}
+## Load libraries
+library(deSolve)
+library(ggplot2)
+library(minpack.lm)
+library(Rsmlx)
+library(dplyr)
+library(scales)
+library(gridExtra)
+library(cowplot)
+library(ggpubr)
+library(grid)
+library(tidyr)
+```
+
+```{r Model4 - TEIRVE: Refractory + Effector Cells (with Hill Coefficient)}
+# Viral Dynamics Model for simulation
+teirv_model <- function(time, state, parameters){
+  with(as.list(c(state, parameters)),{
+    ddt_T  = -beta*T*V - phi*Ip*T + eta*R
+    ddt_Ie = beta*T*V - gamma*Ie               
+    ddt_Ip = gamma*Ie - delta*Ip - k*Ip*E  
+    ddt_R  = phi*Ip*T - eta*R
+    #ddt_V  = p*Ip - c*V
+    ddt_V  = pi*Ip - c*V
+    ddt_E  = theta*E*Ip^h/(Ip^h+r^h)        # Hill Coefficient (h)
+    
+    return(list(c(
+      dT  = ddt_T,
+      dIe = ddt_Ie,
+      dIp = ddt_Ip,
+      dR  = ddt_R,
+      dV  = ddt_V,
+      dE  = ddt_E
+    )))
+  })
+}
+
+
+```
+
+```{r Treatment Model with oseltamivir}
+# treatment Model for simulation
+# Parameters: beta, phi, eta, gamma, delta, k, phi, eta, eps, p, c, theta, h, r
+oselt_model <- function(time, state, parameters){
+  with(as.list(c(state, parameters)),{
+    # Treatment efficacy
+    if (time >= treat_start && time <= treat_start + 5 #treat_end
+        ) {
+      # efficacy is the same for 5 days
+      eps <- avg_efficacy    
+      
+    } else if (time > treat_start + 5  #treat_end
+               ){
+      # exponential decay of efficacy after treatment ends 
+      dt  <-  time-treat_start-5  #
+      eps <- (avg_efficacy * exp(-kcl * (dt)))/(avg_efficacy * (exp(-kcl*(dt))-1)+1)
+    }
+    
+    else {
+      # before treatment starts
+      eps <- 0
+    }
+    
+    ddt_T  <- -beta * T * V - phi * Ip * T + eta * R
+    ddt_Ie <-  beta * T * V - gamma * Ie
+    ddt_Ip <-  gamma * Ie - delta * Ip - k * Ip * E
+    ddt_R  <-  phi * Ip * T - eta * R
+    ddt_Vb <-  eps * pi * Ip - (delta + k * E) * Vb
+    ddt_V  <- (1 - eps) * pi * Ip - c * V
+    ddt_E  <- theta * E * Ip^h / (Ip^h + r^h)
+    
+    
+    # -------- # Observed viral load # 
+    # Total virus = unbound virus + fraction of bound virus 
+    # f determines how much bound virus (Vb) contributes to measured virus 
+    # log10V <- max(log10(V + f * Vb), 0 )
+    
+    return(list(c(
+      dT  = ddt_T,
+      dIe = ddt_Ie,
+      dIp = ddt_Ip,
+      dR  = ddt_R,
+      dVb  = ddt_Vb,
+      dV  = ddt_V,
+      dE  = ddt_E
+    )))
+  })
+}
+
+
+```
+
+
+### Set up directories to read in the observation (flu) data file
+
+```{r Set up directories}
+# ── CONFIGURATION ─────────────────────────────────────────────────────────────
+# Set this to the folder containing the input data (.csv) files, or set the
+# FLU_DATA_DIR environment variable before running this script.
+# ─────────────────────────────────────────────────────────────────────────────
+base_directory <- Sys.getenv("FLU_DATA_DIR", unset = "./data")
+#base_directory <- "/Users/angela.tower/Library/CloudStorage/OneDrive-FredHutchCancerCenter/IAV Data/Monolix/Truncated Fittings/Projects"
+```
+
+```{r read in Flu data}
+# volunteer data consists of only placebo- and oseltamivir (75mg)-treated cohorts
+placebo_oselt_data <- read.csv(file.path(base_directory, "placebo_75oselt.csv"),
+                    header = TRUE,
+                    stringsAsFactors = FALSE,
+                    sep = ",")
+
+
+# Meta-analysis: sort the observed data
+# First: sort by placebo (cat_control = 0) and treated (cat_control = 1)
+# Second: sort by alphanumeric of IDs
+#id_order <- unique( placebo_oselt_data[, c("ID", "cat_control")] )
+#id_order$ID_numeric <- as.numeric( sub("^[^0-9]*([0-9]+).*", "\\1", as.character(id_order$ID)) )
+#id_order <- id_order[ order( id_order$cat_control, id_order$ID_numeric ), ]
+```
+
+### Stratify into placebo- vs oseltamivir-treated
+```{r placebo vs. treated volunteers}
+placebo <- c(    "61A",
+                 "67A",
+                 "49B-A",
+                 "53B-A",
+                 "60B-A",
+                 "19B-B", 
+                 "207B-B", 
+                 "213B-B", 
+                 "312B-B", 
+                 "342B-B", 
+                 "53B-B",
+                 "4A",
+                 "12A",
+                 "18A", 
+                 "30A", 
+                 "33A", 
+                 "48A", 
+                 "52A", 
+                 "71A", 
+                 "77A",
+                 "14B-A", 
+                 "16B-A", 
+                 "18B-A",
+                 "21B-A", 
+                 "28B-A", 
+                     "65B-A", 
+                     "66B-A",
+                     "4B-B", 
+                     "12B-B", 
+                     "15B-B",
+                     "304B-B",
+                     "317B-B", 
+                     "327B-B", 
+                     "329B-B",
+                     "331B-B",
+                     "336B-B", 
+                     "337B-B",
+                     "344B-B", 
+                     "350B-B", 
+                     "55B-B", 
+                     "62B-B", 
+                     "65B-B", 
+                     "70B-B", 
+                     "73B-B"
+             )
+
+oselt_treated <- c("19B-A", 
+                   "22B-A",
+                   "23B-A",
+                   "24B-A",
+                   "43B-A",
+                   "51B-A",
+                   "64B-A",
+                   "67B-A",
+                   "1B-B",
+                   "5B-B",
+                   "6B-B",
+                   "7B-B",
+                   "13B-B",
+                   "16B-B",
+                   "21B-B",
+                   "202B-B",
+                   "205B-B",
+                   "206B-B",
+                   "210B-B",
+                   "211B-B",
+                   "302B-B",
+                   "307B-B",
+                   "309B-B",
+                   "313B-B",
+                   "316B-B",
+                   "318B-B",
+                   "320B-B",
+                   "322B-B",
+                   "323B-B", 
+                   "332B-B",
+                   "333B-B",
+                   "341B-B",
+                   "343B-B",
+                   "343B-B",
+                   "348B-B",
+                   "349B-B",
+                   "51B-B",
+                   "52B-B",
+                   "56B-B",
+                   "71B-B"
+                  )
+```
+
+## Individual and population param from MONOLIX:
+# load the estimated parameter values - population and individual values 
+# controller = 1 = low shedders
+# non-controller = 0 = high shedders
+# fixed parameters: c (viral clearance), beta (viral infectivity), h (hill coefficient), and k (killin rate of effector cells)
+```{r Read in estimated parameters}
+#project_directory <- "~/OneDrive - Fred Hutch Cancer Center/IAV Data/Monolix/Truncated Fittings/Projects/Test Models/"
+project_directory <- Sys.getenv("FLU_PROJECT_DIR", unset = "./Test Models/")
+
+# (AIC: 2351) Run 1 of fixed f = 0.75 to estimate avg_eps for 75mg-treated
+M4a_oselt_treated <- file.path(project_directory,
+            "Oselt_efficacy_individualParameters.txt")
+
+
+########## Read in individual estimates ########## 
+oselt_ind_params <- read.csv(file.path(M4a_oselt_treated,
+               "IndividualParameters/estimatedIndividualParameters.txt"),
+                       header = TRUE,
+                       sep = ",")
+
+# convert the log-transformed parameters: (convert the original parameters only ONCE)
+oselt_ind_params$log10beta_mode  <- 10^oselt_ind_params$log10beta_mode
+oselt_ind_params$log10p_mode     <- 10^oselt_ind_params$log10p_mode
+oselt_ind_params$log10eta_mode   <- 10^oselt_ind_params$log10eta_mode
+oselt_ind_params$log10phi_mode   <- 10^oselt_ind_params$log10phi_mode
+
+pi <- oselt_ind_params$log10p_mode
+
+
+```
+
+
+## Simulate one volunteer of the treated cohort:
+```{r Individual Oselt-simulation}
+ID <- "23B-A" 
+
+# "331B-B" - placebo
+# "53B-B" - placebo
+# "65B-B" - placebo 
+
+# 302B-B - Treated
+# "22B-A" - treated
+# "23B-A" - treated
+# "24B-A" - treated
+# "341B-B" - treated
+volunteer <- which(oselt_ind_params$id == ID 
+                   )   
+volunteer_data <- placebo_oselt_data[placebo_oselt_data$ID == ID,
+                                     ]
+print(volunteer_data)
+# Extract parameters as numeric scalars
+volunteer_parameters <- c(
+  beta         = as.numeric(oselt_ind_params[volunteer, "log10beta_mode"]),
+  delta        = as.numeric(oselt_ind_params[volunteer, "delta_mode"]),
+  pi           = as.numeric(oselt_ind_params[volunteer, "log10p_mode"]),
+  eta          = as.numeric(oselt_ind_params[volunteer, "log10eta_mode"]),
+  phi          = as.numeric(oselt_ind_params[volunteer, "log10phi_mode"]),
+  c            = as.numeric(oselt_ind_params[volunteer, "c_mode"]),
+  gamma        = as.numeric(oselt_ind_params[volunteer, "gamma_mode"]),
+  r            = as.numeric(oselt_ind_params[volunteer, "r_mode"]),
+  theta        = as.numeric(oselt_ind_params[volunteer, "theta_mode"]),
+  k            = as.numeric(oselt_ind_params[volunteer, "k_mode"]),         
+  h            = as.numeric(oselt_ind_params[volunteer, "h_mode"]),
+  avg_efficacy = as.numeric(oselt_ind_params[volunteer, "Avgepsilon_mode"]),
+  kcl          = 2.079    # fixed half-life rate
+)
+
+print(volunteer_parameters)
+
+#Check that all parameters are numeric and finite
+print(volunteer_parameters)
+stopifnot(
+  is.numeric(volunteer_parameters),
+  all(is.finite(volunteer_parameters))
+)
+
+# print to check parameters
+head(volunteer_parameters)
+
+# generate a sequence of time 
+  time_values <- seq(0, 14, by = 0.05)  
+  treat_start = 1    # simulating treatment starts day 1; tinit = 1 in Monolix to stay consistent
+  treat_end =  treat_start + 5 
+  
+
+#------- start: sanity check ---------#
+  #Check efficacy: should show efficacy decay after day 5 
+  avg_eff <- volunteer_parameters[["avg_efficacy"]]
+  kcl <- 2.079
+  eps_R <- sapply(time_values, function(time) {
+    if (time >= treat_start && time <= treat_end) {
+      avg_eff
+      } else if (time > treat_end) {
+        dt <- time - treat_end
+        (avg_eff * exp(-kcl * dt)) /(avg_eff * (exp(-kcl * dt) - 1) + 1)
+    } else {
+      0
+      }
+    })
+
+  # example data frame to see the resulting efficacy rate
+  data.frame(
+    time = time_values,
+    eps = eps_R
+    )[c(1, 11, 21, 51, 61, 101), ]
+
+  print(data.frame)
+#------- end: sanity check ---------# 
+  
+  
+#initialize vector of initial conditions
+  init_conditions <- c( T = 1*10^7  ,
+                       Ie = 0,
+                       Ip = 0,
+                       R  = 0,
+                       Vb = 0,
+                       V  = 0.075,
+                       E  = as.numeric(oselt_ind_params[volunteer, "E0_mode"])
+                      )
+  # Check initial conditions
+  print(init_conditions)
+  stopifnot(
+    is.numeric(init_conditions),
+    all(is.finite(init_conditions))
+  )
+  
+  volunteer_output <- ode(y = init_conditions,
+           times = time_values,
+            func = oselt_model, #teirv_model, # oselt_model,        
+           parms = volunteer_parameters, 
+          method = "lsoda",         # lsoda for stiff systems (vastly different time scales), bdf, adams
+           atol  = 1e-6,
+           rtol  = 1e-6,
+           hmax  = 0.1
+          )   
+
+  
+ #---- convert simulated output to data frame ----#
+ volunteer_output <- as.data.frame(volunteer_output)
+ 
+ head(volunteer_output, 20)
+ #--- Set lower bound = 1e-10 for all outputs (no negatives) ---#
+ #volunteer_output[,-1] <- pmax(volunteer_output[,-1], 0)
+ #head(volunteer_output)
+ 
+ #--- log-transform simulated result: Vb ---#
+ #volunteer_output$bound_vb <- log10(volunteer_output$Vb)
+ 
+ #--- Calculate output of final vl: log10V <- max(log10(V + f * Vb), 0 ) ---#
+  volunteer_output$log10_V <-pmax(log10(volunteer_output$V), 0) 
+ f = 0.75 #as.numeric(oselt_ind_params[volunteer, "f_mode"])
+ volunteer_output$log10_ttl_vl <- pmax(log10(volunteer_output$V + f* volunteer_output$Vb), 0)  
+ head(volunteer_output,30)
+ #-----------------------------------#
+ 
+ #volunteer_output$plot_vl <- ifelse(volunteer_output$log10_ttl_vl < 1e-20, 0, volunteer_output$log10_ttl_vl)
+ 
+ tail(volunteer_output, 150)
+ #-----------------------------------#
+ 
+ # plotting simulation results
+ volunteer_oselt_plot <- ggplot() + 
+    # Model Simulation: Viral load
+    geom_line(data = volunteer_output, 
+              aes(x = time, 
+                  y = log10_ttl_vl, #log10_ttl_vl, #plot_vl, #
+                  color = ifelse(ID %in% placebo, "Placebo", "Treated")
+                  #color = "Viral Titer"
+                  ), 
+              linewidth = 1, 
+              alpha = 0.7, 
+              linetype = "solid") +
+     
+    #geom_line(data = volunteer_output, 
+    #          aes(x = time, y = Vb, color = "Bound Virus"
+    #              ), 
+    #          linewidth = 0.8, alpha = 0.5, linetype = "dashed") +
+
+ #------------------------------------------------------
+ #----------- Observed volunteer data points ----------- 
+ #------------------------------------------------------
+    geom_point(data = volunteer_data, 
+               aes(x = time, 
+                   y = viral_titer, 
+                   color = "Observed Data"), 
+               size = 2, 
+               alpha = 0.9) +
+    
+    # Add limit of detection line (here, the LOD is to 1e-10 for plotting)
+    geom_hline(yintercept = 1e-10, 
+                linetype = "dashed",
+                color = "gray30",
+                alpha = 0.7) +
+    
+    scale_color_manual(
+      values = c("Viral Titer" = "red3",
+                 # UNCOMMENT BELOW TO PLOT THE EFFECTOR CELL POPULATION
+                 "Bound Virus" = "pink2",
+                 "Observed Data" = "black",
+                 "Treated" = "maroon",
+                 "Placebo" = "goldenrod",
+                 "LoD" = "gray50",
+                 "Treated", 
+                 "Placebo"
+                 ),
+      breaks = c("Viral Titer", "Bound Virus", "Observed Data", "LoD"),  
+      name = "Compartment"
+    ) +
+    
+  #------------------------------------------------------
+  ################ x-axis scaling ################ 
+  #------------------------------------------------------
+    scale_x_continuous(
+      name = "Days post-inoculation (DPI)",
+      breaks = seq(0, 10, by = 1),
+      limits = c(0, 10)
+    ) +
+  
+  #------------------------------------------------------
+  ################ y-axis scaling ################  
+  #------------------------------------------------------
+    scale_y_continuous(
+      name = expression(paste("Viral load (log"[10], " TCID"[50], "/mL)")),
+      breaks = seq(0, 8, by = 1),
+      limits = c(0, 8)
+    ) +
+    
+    labs(title = paste("Volunteer", ID)) +
+    
+   #------------------------------------------------------
+   ################ plotting themes ################ 
+   #------------------------------------------------------
+    theme_classic() +
+    theme(
+      panel.grid.major.y = element_line(color = "gray90", size = 0.7),
+      legend.position = "top",  # Show legend for compartments
+      legend.title = element_text(size = 12, face = "bold"),
+      legend.text  = element_text(size = 12),
+      axis.title   = element_text(size = 12, face = "bold"),
+      axis.text    = element_text(size = 12),
+      #plot.title.  = element_text(size = 12, face = "bold", hjust = 0.5),
+      panel.border = element_rect(color = "black", fill = NA, size = 0.5)
+    )
+  
+ # print plot
+ print(volunteer_oselt_plot)
+  
+```
+
+## Simulate Oselt-treatment Model:
+# All individual viral simulation and effector cell curves using Model
+# Fixed params: T0 = 10^7; Individual trajectories: vl and effector cells
+# kcl = 2.079 #8 hr half-life of oseltamivir --> 1/3 day --> elimination rate of 2.079 per day
+```{r For-loop: Numericallly Solve and Simulate Virus Dynamics Model}
+
+# define dictionaries to store outputs 
+#plot_list <- list()
+all_oselt_outputs <- list()
+limit_of_detection <- 1e-10  # Adjust based on LODs
+#treat_start = 1           # treatment starts 1 day post infection
+treat_start = 1            # treatment starts day of viral load observation (match Monolix)
+treat_end =  treat_start + 5   # 5 days of oseltamavir
+
+#extract and plot for each volunteer within for-loop
+for(ID in unique(placebo_oselt_data$ID)){
+  
+  #ID = "28B-A"                                # comment out 'ID' to loop through all
+  i = which(oselt_ind_params$id == ID)        # test "51B-B" 
+  
+  # Volunteer data
+  volunteer_data <- placebo_oselt_data[placebo_oselt_data$ID == ID
+                                       ,]
+
+#------------------------------------------------------
+# Virus: parameter estimates obtained from the data frame for the specific ID
+# parameter estimated from MONOLIX (SAEM algorithm) simulation
+oselt_params <- c(
+  beta   = oselt_ind_params[i,"log10beta_mode"],      #infectivity rate
+  delta  = oselt_ind_params[i,"delta_mode"],          #death rate of Ip cells
+  pi 	   = oselt_ind_params[i,"log10p_mode"],         #production rate of V
+  eta	   = oselt_ind_params[i,"log10eta_mode"],       #reversion from refractory to target cell
+  phi    = oselt_ind_params[i,"log10phi_mode"],       #conversion to refractory state from target cell 
+  c	     = oselt_ind_params[i,"c_mode"],              #fixed
+  gamma	 = oselt_ind_params[i,"gamma_mode"],           #delay from Ie to Ip
+  r	     = oselt_ind_params[i,"r_mode"],              #pmin(estimates_2a[i,"r_mode"], upper_bounds$r),
+  theta  = oselt_ind_params[i,"theta_mode"],          #pmin(estimates_2a[i,"theta_mode"], upper_bounds$theta),
+  k	     = oselt_ind_params[i,"k_mode"],
+  h      = oselt_ind_params[i,"h_mode"],       #ADJUST h-parameter to a fixed value!
+  avg_efficacy = oselt_ind_params[i,"Avgepsilon_mode"], #Pop avg = 0.97
+  f      = oselt_ind_params[i,"f_mode"],      # Fixed = 0.75
+  kcl    = 2.079 #8 hr half-life of oseltamivir --> 1/3 day --> elimination rate of 2.079 per day
+)
+
+#------------------------------------------------------
+# Initial conditions for each compartment
+  T_0  = 1*10^7            # Owens et al., 2025
+  Ie_0 = 0
+  Ip_0 = 0
+  R_0  = 0
+  Vb_0 = 0
+  V_0 = 0.075  
+
+# Estimated initial effector cells
+  E_0 = oselt_ind_params[i,"E0_mode"]
+
+
+#------------------------------------------------------
+#run ODE
+#initialize empty vector
+#params = c()
+
+#generate a sequence of time 
+  time_values <- seq(0, 10, by = 0.05)  
+
+#initialize vector of initial conditions
+  init_conditions <- c( T = T_0,
+                       Ie = Ie_0,
+                       Ip = Ip_0,
+                       R  = R_0,
+                       Vb = Vb_0,
+                       V  = V_0,
+                       E  = E_0
+                      )
+#------------------------------------------------------
+###### SIMULATING THE MODEL ###########
+#------------------------------------------------------
+oselt_output <- ode(y = init_conditions,
+           times = time_values,
+            func = oselt_model,        # refractory_immune_only, #teirv_model
+           parms = oselt_params, 
+          method = "lsoda",       # lsoda for stiff systems (vastly different time scales), bdf, adams
+           atol  = 1e-6,
+           rtol  = 1e-6,
+           hmax  = 0.1
+          )   
+
+#oselt_output[,-1] <- pmax(oselt_output[,-1], 1e-20)       # applying lower bound: 1E-10 to all outputs
+oselt_output <- as.data.frame(oselt_output)
+
+# add simulated individual's ID
+#oselt_output$ID <- ID
+
+head(oselt_output)
+
+
+#------------------------------------------------------
+# Add metadata - Change the labeling of group here
+## -------------------------------------------------------##
+#oselt_output$ID <- ID
+#output$group <- ifelse(ID %in% controllers, "Low-shedder", "High-shedder")
+#oselt_output$group <- ifelse(ID %in% placebo, "Placebo", "Treated")
+
+## -------------------------------------------------------##
+### Log-transforming VL (bound and unbound) and set values below 1e-10 (LOD) to 0 ### 
+## -------------------------------------------------------##
+  #oselt_output$bound_vb    <- log10(oselt_output$Vb)
+  #oselt_output$log10vl    <- pmax(log10(oselt_output$V), 0)
+  #oselt_output$log10vb   <- pmax(log10(oselt_output$Vb),0)
+  
+  f = oselt_ind_params[i,"f_mode"]        # f = 0.75 (fixed)
+  oselt_output$ttl_vl <- pmax(log10(oselt_output$V + f * oselt_output$Vb), 0) 
+ 
+  # print to check
+  head(oselt_output)
+  
+## -------------------------------------------------------##
+### Log-transforming bound virus (Vb) and set values below 1e-10 (LOD) to 0 ### 
+## -------------------------------------------------------##
+  #oselt_output$bound_vb <- log10(oselt_output$Vb)
+  #oselt_output$bound_vb_plot <- ifelse(oselt_output$bound_vb < 1e-20, 
+  #                                 0, oselt_output$Vb)
+  # print to check
+  #head(oselt_output)
+  
+## -------------------------------------------------------##
+### Log-transforming Refractory Compartment and setting lower LOD ### 
+## -------------------------------------------------------##
+   oselt_output$refrac_log10 <- log10(oselt_output$R)
+   oselt_output$refrac_plot <-  ifelse(oselt_output$refrac_log10 < limit_of_detection,
+                                 0, oselt_output$refrac_log10)      # Refractory cells
+   
+## -------------------------------------------------------##
+### Log-transforming Effector Compartment and setting lower LOD ### 
+## -------------------------------------------------------##
+   oselt_output$effector_log10 <- log10(oselt_output$E)
+   oselt_output$effector_plot <- ifelse(oselt_output$effector_log10 < limit_of_detection,
+                                  0, oselt_output$effector_log10)    # Effector cells  
+   
+     
+## -------------------------------------------------------##
+### Log-transforming Infected Cells (Ip) Compartment and setting lower LOD ### 
+## -------------------------------------------------------##
+   oselt_output$infected_log10 <- log10(oselt_output$Ip)
+   oselt_output$infected_plot <- ifelse(oselt_output$infected_log10 < limit_of_detection,
+                                  0, oselt_output$infected_log10)       # Infected cells
+   
+        
+#------------------------------------------------------
+### Log-transforming Target Cells (T) Compartment ### 
+#------------------------------------------------------
+   oselt_output$T <- log10(oselt_output$T)
+   
+   oselt_output$Ie <- log10(oselt_output$Ie)
+   oselt_output$Ip <- log10(oselt_output$Ip)
+   
+   # total infected cells
+   oselt_infected_cells <- oselt_output$Ie + oselt_output$Ip
+
+
+#------------------------------------------------------
+# PLOT SIMULATED RESULTS
+#------------------------------------------------------
+  
+vl_oselt_plot <- ggplot() + 
+    # Model Simulation: Viral load
+    geom_line(data = oselt_output, 
+              aes(x = time, y = ttl_vl, #log10vl, # ttl_vl, 
+                  color = ifelse(ID %in% placebo, "Placebo", "Treated")
+                  #color = "Viral Titer"
+                  ), 
+              linewidth = 1, alpha = 0.7, linetype = "solid") +
+     
+    #geom_line(data = oselt_output, 
+    #          aes(x = time, y = log10vb, #bound_vb, #bound_vb_plot, 
+    #              color = Bound Virus #ifelse(ID %in% placebo, "Placebo", "Treated")
+    #               color = "Bound Virus"), 
+    #          linewidth = 0.8, alpha = 0.5, linetype = "dashed") +
+
+#------------------------------------------------------
+    # Model Simulation: Effector cells - the trajectory should be a horizontal line 
+    # (graphing the initial E0 population; no dynamics)
+ ### UNCOMMENT BELOW TO PLOT THE EFFECTOR CELL POPULATION ### 
+    # geom_line(data = oselt_output,
+    #       aes(x = time, y = effector_plot, color = "Effector Cells"),
+    #          linewidth = 1, alpha = 0.5, linetype = "solid") +
+
+#------------------------------------------------------
+    # Model Simulation: Refractory cells
+   ### UNCOMMENT BELOW TO PLOT THE REFRACTORY CELL POPULATION ### 
+     #geom_line(data = oselt_output,
+     #      aes(x = time, y = refrac_plot, color = "Refractory Cells"),
+     #          linewidth = 1, alpha = 0.5, linetype = "dashed") +
+
+#------------------------------------------------------
+    # Model Simulation: Target cells
+ ### UNCOMMENT BELOW TO PLOT THE TARGET CELL POPULATION ### 
+     #geom_line(data = oselt_output,
+     #       aes(x = time, y = T , color = "Target Cells"),
+     #         linewidth = 1, alpha = 0.5, linetype = "solid") +
+     
+#------------------------------------------------------
+     # Model Simulation: Infected cells - Ip
+ ### UNCOMMENT BELOW TO PLOT THE TOTAL INFECTED CELL POPULATION ### 
+    # geom_line(data = output,
+    #       aes(x = time, y = Ip, color = "Infected Cells"), 
+    #          linewidth = 1, alpha = 0.7, linetype = "solid") +   
+     
+  
+#------------------------------------------------------
+# Observed volunteer data points 
+#------------------------------------------------------
+    geom_point(data = volunteer_data, 
+               aes(x = time, 
+                   y = viral_titer, 
+                   color = "black" #ifelse(ID %in% placebo, "Placebo", "Treated")
+                   ), 
+               size = 2.5, alpha = 0.9) +
+    
+    # Add limit of detection line (here, the LOD is to 1e-10 for plotting)
+    geom_hline( yintercept = 1e-10, 
+                linetype = "dashed",
+                color = "gray30",
+                alpha = 0.7) +
+    
+    scale_color_manual(
+      values = c("Viral Titer" = "red3",
+                 "Bound Virus" = "pink2",
+                 # UNCOMMENT BELOW TO PLOT THE EFFECTOR CELL POPULATION
+                 "Effector Cells" = "purple4",
+                 "Refractory Cells" = "#F39C12",
+                 "LoD" = "gray50",
+                 "Target Cells" = "lightblue",
+                 "Treated" = "maroon",
+                 "Placebo" = "goldenrod"
+                 ),
+      breaks = c("Viral Titer", 
+                 "Effector Cells", 
+                 "Refractory Cells",
+                 "Target Cells", 
+                 "Infected Cells", 
+                 "LoD", 
+                 "Treated", 
+                 "Placebo"),  
+      name = "Compartment"
+    ) +
+    
+#------------------------------------------------------
+################ x-axis scaling ################ 
+#------------------------------------------------------
+    scale_x_continuous(
+      name = "Days post-inoculation (DPI)",
+      breaks = seq(0, 10, by = 2),
+      limits = c(0, 10)
+    ) +
+    
+#------------------------------------------------------
+################ y-axis scaling ################ 
+#------------------------------------------------------
+    scale_y_continuous(
+      name = expression(paste("Viral load (log"[10], " TCID"[50], "/mL)")),
+      breaks = seq(0, 8, by = 1),
+      limits = c(0, 8)
+    ) +
+    
+    labs(title = paste("Volunteer", ID)) +
+
+#------------------------------------------------------    
+################ plotting themes ################ 
+#------------------------------------------------------
+    theme_classic() +
+    theme(
+      panel.grid.major.y = element_line(color = "gray90", size = 0.3),
+      legend.position = "right",  # Show legend for compartments
+      legend.title = element_text(size = 10, face = "bold"),
+      legend.text  = element_text(size = 9),
+      axis.title   = element_text(size = 11, face = "bold"),
+      axis.text    = element_text(size = 10),
+      #plot.title.  = element_text(size = 12, face = "bold", hjust = 0.5),
+      panel.border = element_rect(color = "black", fill = NA, size = 0.5)
+    )
+ 
+#------------------------------------------------------ 
+# Add virus plot to list
+ #plot_list[[as.character(ID)]] <- vl_plot
+ all_oselt_outputs[[as.character(ID)]] <- oselt_output
+
+ print(vl_oselt_plot)
+ #print(effector_plot)
+}
+
+
+#------------------------------------------------------
+# Combine all plots into a single arrangement with the correct corresponding ID as column1
+ combined_oselt_output <- bind_rows(all_oselt_outputs,
+                                    .id = "ID")
+
+
+ head(combined_oselt_output)
+ 
+```
+
+# Store treated individuals into a dataframe
+```{r Only Treated Individuals}
+# storing only using treated individuals to simulate
+oselt_treated_ind_params <- oselt_ind_params[oselt_ind_params$id %in% oselt_treated,]
+oselt_treated_obs_data <- placebo_oselt_data[placebo_oselt_data$ID %in% oselt_treated,]
+
+head(oselt_treated_ind_params)
+head(oselt_treated_obs_data)
+```
+
+##  simulating ONLY the treated-individuals
+```{r For-loop: Numericallly Solve and Simulate Treated Volunteers}
+
+# define dictionaries to store outputs 
+#plot_list <- list()
+all_oselt_treated_outputs <- list()
+limit_of_detection <- 1e-10  # Adjust based on LODs
+
+#treat_start = 1           # treatment starts 1 day post infection
+treat_start = 1            # treatment starts day of viral load observation (match Monolix)
+treat_end =  treat_start + 5   # 5 days of oseltamavir
+
+#extract and plot for each volunteer within for-loop
+for(ID in unique(oselt_treated_ind_params$id)){
+  
+  #ID = "28B-A"                                # comment out 'ID' to loop through all
+  i = which(oselt_treated_ind_params$id == ID)        # test "51B-B" 
+  
+  # Volunteer data
+  oselt_volunteer_data <- oselt_treated_obs_data[oselt_treated_obs_data$ID == ID,]
+  #oselt_treated_ind_params[oselt_treated_ind_params$ID == ID,]
+
+#------------------------------------------------------
+# Virus: parameter estimates obtained from the data frame for the specific ID
+# parameter estimated from MONOLIX (SAEM algorithm) simulation
+oselt_params <- c(
+  beta   = oselt_treated_ind_params[i,"log10beta_mode"],      #infectivity rate
+  delta  = oselt_treated_ind_params[i,"delta_mode"],          #death rate of Ip cells
+  pi 	   = oselt_treated_ind_params[i,"log10p_mode"],         #production rate of V
+  eta	   = oselt_treated_ind_params[i,"log10eta_mode"],       #reversion from refractory to target cell
+  phi    = oselt_treated_ind_params[i,"log10phi_mode"],       #conversion to refractory state from target cell 
+  c	     = oselt_treated_ind_params[i,"c_mode"],              #fixed
+  gamma	 = oselt_treated_ind_params[i,"gamma_mode"],           #delay from Ie to Ip
+  r	     = oselt_treated_ind_params[i,"r_mode"],              #pmin(estimates_2a[i,"r_mode"], upper_bounds$r),
+  theta  = oselt_treated_ind_params[i,"theta_mode"],          #pmin(estimates_2a[i,"theta_mode"], upper_bounds$theta),
+  k	     = oselt_treated_ind_params[i,"k_mode"],
+  h      = oselt_treated_ind_params[i,"h_mode"],       #ADJUST h-parameter to a fixed value!
+  avg_efficacy = oselt_treated_ind_params[i,"Avgepsilon_mode"], #Pop avg = 0.97
+  f      = oselt_treated_ind_params[i,"f_mode"],      # Fixed = 0.75
+  kcl    = 2.079 #8 hr half-life of oseltamivir --> 1/3 day --> elimination rate of 2.079 per day
+)
+
+#------------------------------------------------------
+# Initial conditions for each compartment
+  T_0  = 1*10^7            # Owens et al., 2025
+  Ie_0 = 0
+  Ip_0 = 0
+  R_0  = 0
+  Vb_0 = 0
+  V_0 = 0.075  
+
+# Estimated initial effector cells
+  E_0 = oselt_treated_ind_params[i,"E0_mode"]
+  
+# fixed f = 0.75
+  f = oselt_treated_ind_params[i,"f_mode"]        # f = 0.75 (fixed)
+
+#------------------------------------------------------
+#run ODE
+#initialize empty vector
+#params = c()
+
+#generate a sequence of time 
+  time_values <- seq(0, 10, by = 0.05)  
+
+#initialize vector of initial conditions
+  init_conditions <- c( T = T_0,
+                       Ie = Ie_0,
+                       Ip = Ip_0,
+                       R  = R_0,
+                       Vb = Vb_0,
+                       V  = V_0,
+                       E  = E_0
+                      )
+#------------------------------------------------------
+# SIMULATING THE MODEL ###########
+#------------------------------------------------------
+oselt_treated_output <- ode(y = init_conditions,
+           times = time_values,
+            func = oselt_model,        # refractory_immune_only, #teirv_model
+           parms = oselt_params, 
+          method = "lsoda",       # lsoda for stiff systems (vastly different time scales), bdf, adams
+           atol  = 1e-6,
+           rtol  = 1e-6,
+           hmax  = 0.1
+          )   
+
+#oselt_output[,-1] <- pmax(oselt_output[,-1], 1e-20)       # applying lower bound: 1E-10 to all outputs
+oselt_treated_output <- as.data.frame(oselt_treated_output)
+
+# add simulated individual's ID
+#oselt_output$ID <- ID
+
+head(oselt_treated_output)
+
+
+#------------------------------------------------------
+# Add metadata - Change the labeling of group here
+## -------------------------------------------------------##
+#oselt_output$ID <- ID
+#output$group <- ifelse(ID %in% controllers, "Low-shedder", "High-shedder")
+oselt_treated_output$group <- ifelse(ID %in% placebo, "Placebo", "Treated")
+
+## -------------------------------------------------------##
+### Log-transforming VL (bound and unbound) and set values below 1e-10 (LOD) to 0 ### 
+## -------------------------------------------------------##
+  #oselt_output$bound_vb    <- log10(oselt_output$Vb)
+  #oselt_output$log10vl    <- pmax(log10(oselt_output$V), 0)
+  #oselt_output$log10vb   <- pmax(log10(oselt_output$Vb),0)
+  
+  
+  oselt_treated_output$ttl_vl <- pmax(log10(oselt_treated_output$V + f * oselt_treated_output$Vb), 0) 
+ 
+  # print to check
+  head(oselt_treated_output)
+  
+  
+## -------------------------------------------------------##
+### Log-transforming bound virus (Vb) and set values below 1e-10 (LOD) to 0 ### 
+## -------------------------------------------------------##
+  #oselt_output$bound_vb <- log10(oselt_output$Vb)
+  #oselt_output$bound_vb_plot <- ifelse(oselt_output$bound_vb < 1e-20, 
+  #                                 0, oselt_output$Vb)
+  # print to check
+  #head(oselt_output)
+  
+## -------------------------------------------------------##
+### Log-transforming Refractory Compartment and setting lower LOD ### 
+## -------------------------------------------------------##
+   oselt_treated_output$refrac_log10 <- log10(oselt_treated_output$R)
+   oselt_treated_output$refrac_plot <-  ifelse(oselt_treated_output$refrac_log10 < limit_of_detection,
+                                 0, oselt_treated_output$refrac_log10)      # Refractory cells
+   
+  
+## -------------------------------------------------------##
+### Log-transforming Effector Compartment and setting lower LOD ### 
+## -------------------------------------------------------##
+   oselt_treated_output$effector_log10 <- log10(oselt_treated_output$E)
+   oselt_treated_output$effector_plot <- ifelse(oselt_treated_output$effector_log10 < limit_of_detection,
+                                  0, oselt_treated_output$effector_log10)    # Effector cells  
+   
+     
+## -------------------------------------------------------##
+### Log-transforming Infected Cells (Ip) Compartment and setting lower LOD ### 
+## -------------------------------------------------------##
+   oselt_treated_output$infected_log10 <- log10(oselt_treated_output$Ip)
+   oselt_treated_output$infected_plot <- ifelse(oselt_treated_output$infected_log10 < limit_of_detection,
+                                  0, oselt_treated_output$infected_log10)       # Infected cells
+   
+#------------------------------------------------------
+### Log-transforming Target Cells (T) Compartment ### 
+#------------------------------------------------------
+   oselt_treated_output$T <- log10(oselt_treated_output$T)
+   
+   oselt_treated_output$Ie <- log10(oselt_treated_output$Ie)
+   oselt_treated_output$Ip <- log10(oselt_treated_output$Ip)
+   
+   # total infected cells
+   oselt_infected_cells <- oselt_treated_output$Ie + oselt_treated_output$Ip
+
+
+#------------------------------------------------------
+# PLOT SIMULATED RESULTS  ###########################
+#------------------------------------------------------
+  
+vl_oselt_treated_plot <- ggplot() + 
+    # Model Simulation: Viral load
+    geom_line(data = oselt_treated_output, 
+              aes(x = time, y = ttl_vl, #log10vl, # ttl_vl, 
+                  #color = ifelse(ID %in% placebo, "Placebo", "Treated")
+                  color = "Viral Titer"
+                  ), 
+              linewidth = 1, alpha = 0.7, linetype = "solid") +
+ 
+#------------------------------------------------------
+# Observed volunteer data points ################ 
+#------------------------------------------------------
+    geom_point(data = oselt_volunteer_data, 
+               aes(x = time, 
+                   y = viral_titer, 
+                   color = "black" #ifelse(ID %in% placebo, "Placebo", "Treated")
+                   ), 
+               size = 2.5, alpha = 0.9) +
+    
+    # Add limit of detection line (here, the LOD is to 1e-10 for plotting)
+    geom_hline( yintercept = 1e-10, 
+                linetype = "dashed",
+                color = "gray30",
+                alpha = 0.7) +
+    
+    scale_color_manual(
+      values = c("Viral Titer" = "orange",
+                 "Bound Virus" = "pink2",
+                 # UNCOMMENT BELOW TO PLOT THE EFFECTOR CELL POPULATION
+                 "Effector Cells" = "purple4",
+                 "Refractory Cells" = "#F39C12",
+                 "LoD" = "gray50",
+                 "Target Cells" = "lightblue",
+                 "Treated" = "maroon",
+                 "Placebo" = "goldenrod"
+                 ),
+      breaks = c("Viral Titer", 
+                 "Effector Cells", 
+                 "Refractory Cells",
+                 "Target Cells", 
+                 "Infected Cells", 
+                 "LoD", 
+                 "Treated", 
+                 "Placebo"),  
+      name = "Compartment"
+    ) +
+    
+    
+  ################ x-axis scaling ################ 
+    scale_x_continuous(
+      name = "Days post-inoculation (DPI)",
+      breaks = seq(0, 10, by = 2),
+      limits = c(0, 10)
+    ) +
+    
+  ################ y-axis scaling ################ 
+    scale_y_continuous(
+      name = expression(paste("Viral load (log"[10], " TCID"[50], "/mL)")),
+      breaks = seq(0, 8, by = 1),
+      limits = c(0, 8)
+    ) +
+    
+    labs(title = paste("Volunteer", ID)) +
+    
+  ################ plotting themes ################ 
+    theme_classic() +
+    theme(
+      panel.grid.major.y = element_line(color = "gray90", size = 0.3),
+      legend.position = "right",  # Show legend for compartments
+      legend.title = element_text(size = 10, face = "bold"),
+      legend.text  = element_text(size = 9),
+      axis.title   = element_text(size = 11, face = "bold"),
+      axis.text    = element_text(size = 10),
+      #plot.title.  = element_text(size = 12, face = "bold", hjust = 0.5),
+      panel.border = element_rect(color = "black", fill = NA, size = 0.5)
+    )
+  
+# Add virus plot to list
+ #plot_list[[as.character(ID)]] <- vl_plot
+ all_oselt_treated_outputs[[as.character(ID)]] <- oselt_treated_output
+
+ print(vl_oselt_treated_plot)
+ 
+}
+
+
+# Combine all plots into a single arrangement with the correct corresponding ID as column1
+ combined_oselt_treated_output <- bind_rows(all_oselt_treated_outputs,
+                                    .id = "ID")
+
+
+ head(combined_oselt_treated_output)
+ 
+```
+
+## Facet simulated viral load (placebo + treated) plots together
+```{r Simulated VD + Treated faceted plot}
+#----------------------------------------#
+# order the simulated results:
+#----------------------------------------#
+# placebo volunteers first, then oselt-treated
+# IDs in numerical/alphabetical order
+combined_oselt_output <- combined_oselt_output %>%
+  mutate(
+    Treatment = ifelse(ID %in% placebo, "Placebo", "Treated")
+  )
+
+id_order <- combined_oselt_output %>%
+  distinct(ID, Treatment) %>%
+  arrange(Treatment != "Placebo", ID) %>%
+  pull(ID)
+
+combined_oselt_output <- combined_oselt_output %>%
+  mutate(ID = factor(ID, levels = id_order))
+
+sorted_placebo_oselt_data <- placebo_oselt_data %>%
+  mutate(ID = factor(ID, levels = id_order))
+
+#----------------------------------------#
+#------ Plot the simulated results ------#
+#----------------------------------------#
+ faceted_oselt_plot <- ggplot() + 
+  # Model prediction: viral load lines for each individual
+  geom_line(data = combined_oselt_output, 
+            aes (x = time, 
+                 y = ttl_vl, 
+                 color = ifelse(ID %in% placebo, "Placebo", "Treated"), 
+                 group = ID
+                 ),
+            linewidth = 1) + 
+  # observed data points
+  geom_point(data = sorted_placebo_oselt_data, 
+             aes(x = time,
+                 y = viral_titer, 
+                 ), 
+             color = "black",
+             size = 1.2
+             ) +
+  
+  # Limit of detection line
+  geom_hline(yintercept = limit_of_detection, 
+             linetype = "dashed",
+             color = "gray50", 
+             alpha = 0.7) +
+  
+  
+  # Manually assign color
+  scale_color_manual(values = c(
+                                "Placebo" = "blue3",
+                                "Treated" = "darkorange"
+                 ),
+      name = "Treatment"
+      ) +
+  
+  # Facet wrap all simulations into one plot
+  facet_wrap(~ ID, 
+             #ncol = 9,
+             nrow = 6, 
+             scales = "fixed"
+             ) + 
+  
+  # Define x-axis
+  scale_x_continuous(
+    name = "Days post-inoculation (DPI)",
+    breaks = seq(0, 9, by = 2),
+    limits = c(0, 9)
+  ) +
+  
+  # Define y-axis
+  scale_y_continuous(
+    name = expression(paste("Viral load (log"[10], " TCID"[50], "/mL)")),
+    breaks = seq(0, 8, by = 2),
+    limits = c(0, 8)
+    
+    #---- Secondary axis on right ----
+    #sec.axis = sec_axis(
+    #  transform = ~., 
+    #  name = expression(paste("Effector Cell Population (log"[10], "cells/mL")),
+    #  breaks = seq(0, 8, by = 2)
+    #  ) 
+  )+
+  
+  labs(
+    #title = "Individual Viral Load",
+    title = "Model fits to placebo and oselt-treated (fixed: c, beta, coV: r)"
+    #caption = paste("Dashed line: Limit of detection (", limit_of_detection, " log10 TCID50/mL)")
+  ) +
+  
+  theme_classic() +
+  theme(
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_line(size = 0.25, color = "gray90"),  # Keep light grid for reference
+    axis.ticks.length = unit(0.4, "cm"),
+    strip.text = element_text(size = 12, face = "bold"),
+    # Legend: bottom right position (x,y)= c(0.93, 0.05)
+    legend.position = "top",
+    legend.text = element_text(size = 16),
+    
+    axis.title = element_text(size = 20, #face = "bold"
+                              ),
+    axis.text = element_text(size = 14),
+    
+    #axis tick labels
+    axis.text.x = element_text(size = 16, angle = 45),
+    axis.text.y = element_text(size = 14),
+    axis.title.y = element_text(size = 20, face = "bold"),
+    
+    #axis.ticks = element_blank(),            #no tick marks
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(size = 12, hjust = 0.5, color = "gray30"),
+    strip.background = element_rect(fill = "gray90", color = "gray50", linewidth = 0.5)
+  )
+
+  
+  faceted_oselt_plot
+```
+
+```{r Saving simulated treatment faceted plot}
+Figure_dir <- Sys.getenv("FLU_FIGURE_DIR", unset = "./figures")
+ggsave(file.path(FIGURE_DIR, "faceted_oselt_plot.png"), 
+       faceted_oselt_plot, 
+       width = 18, 
+       height = 14, 
+       bg = "transparent",
+       dpi = 500
+     )
+```
+
+
+## Facet ONLY Treated-simulation results viral load plot together
+```{r Only Treatment-Simulation faceted plot}
+#----------------------------------------#
+# order the simulated results:
+#----------------------------------------#
+# placebo volunteers first, then oselt-treated
+# IDs in numerical/alphabetical order
+combined_oselt_treated_output <- combined_oselt_treated_output %>%
+  mutate(
+    Treatment = ifelse(ID %in% oselt_treated, "Treated")
+  )
+
+treated_id_order <- combined_oselt_output %>%
+  distinct(ID, Treatment) %>%
+  arrange(Treatment != "Treated", ID) %>%
+  pull(ID)
+
+combined_oselt_treated_output <- combined_oselt_treated_output %>%
+  mutate(ID = factor(ID, levels = id_order))
+
+sorted_treated_oselt_data <- oselt_treated_obs_data %>%
+  mutate(ID = factor(ID, levels = treated_id_order))
+
+#----------------------------------------#
+#------ Plot the simulated results ------#
+#----------------------------------------#
+ faceted_treated_oselt_plot <- ggplot() + 
+  # Model prediction: viral load lines       for each individual
+  geom_line(data = combined_oselt_treated_output, 
+            aes (x = time, 
+                 y = ttl_vl, 
+                 color = "Treated", #ifelse(ID %in% oselt_treated, "Treated"), 
+                 group = ID
+                 ),
+            linewidth = 1) + 
+  # observed data points
+  geom_point(data = sorted_treated_oselt_data, 
+             aes(x = time,
+                 y = viral_titer, 
+                 ), 
+             color = "black",
+             size = 1.2
+             ) +
+  guides(color = "none") +  #remove the color legend 
+  # Limit of detection line
+  geom_hline(yintercept = limit_of_detection, 
+             linetype = "dashed",
+             color = "gray50", 
+             alpha = 0.7) +
+  
+  
+  # Manually assign color
+  scale_color_manual(values = c(
+                                #"Placebo" = "blue3",
+                                "Treated" = "darkorange"
+                 ),
+      #name = "Treatment"
+      ) +
+  
+  # Facet wrap all simulations into one plot
+  facet_wrap(~ ID, 
+             ncol = 8,
+             #nrow = 6, 
+             scales = "fixed"
+             ) + 
+  
+  # Define x-axis
+  scale_x_continuous(
+    name = "Days post-inoculation (DPI)",
+    breaks = seq(0, 8, by = 2),
+    limits = c(0, 8)
+  ) +
+  
+  # Define y-axis
+  scale_y_continuous(
+    name = expression(paste("Viral load (log"[10], " TCID"[50], "/mL)")),
+    breaks = seq(0, 8, by = 2),
+    limits = c(0, 8)
+    
+    #---- Secondary axis on right ----
+    #sec.axis = sec_axis(
+    #  transform = ~., 
+    #  name = expression(paste("Effector Cell Population (log"[10], "cells/mL")),
+    #  breaks = seq(0, 8, by = 2)
+    #  ) 
+  )+
+  
+  labs(
+    #title = "Individual Viral Load",
+    #title = "Model fits to placebo and oselt-treated (fixed: c, beta, coV: r)"
+    #caption = paste("Dashed line: Limit of detection (", limit_of_detection, " log10 TCID50/mL)")
+  ) +
+  
+  theme_classic() +
+  theme(
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_line(size = 0.25, color = "gray90"),  # Keep light grid for reference
+    axis.ticks.length = unit(0.4, "cm"),
+    strip.text = element_text(size = 12, face = "bold"),
+    # Legend: bottom right position (x,y)= c(0.93, 0.05)
+    #legend.position = "top",
+    #legend.text = element_text(size = 16),
+    legend.text = element_blank(),
+    axis.title = element_text(size = 20, #face = "bold"
+                              ),
+    axis.text = element_text(size = 14),
+    
+    #axis tick labels
+    axis.text.x = element_text(size = 16, angle = 45),
+    axis.text.y = element_text(size = 14),
+    axis.title.y = element_text(size = 20, face = "bold"),
+    
+    #axis.ticks = element_blank(),            #no tick marks
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(size = 12, hjust = 0.5, color = "gray30"),
+    strip.background = element_rect(fill = "gray90", color = "gray50", linewidth = 0.5)
+  )
+
+  
+  faceted_treated_oselt_plot
+  
+#--- Save figure ----#
+Figure_dir <- Sys.getenv("FLU_FIGURE_DIR", unset = "./figures")
+ggsave(file.path(FIGURE_DIR, "faceted_treated_oselt_plot.png"), 
+     faceted_treated_oselt_plot, 
+       width = 8.27, #12, 
+       height = 10, #12, 
+       bg = "transparent",
+       dpi = 600)
+```
+
+
+### Note: Run this code chunk to save "oselt_long_data" to an array for stats analysis
+```{r Params for Boxplots}
+# placebo parameter values
+placebo_beta_param  <- oselt_ind_params %>% filter(id %in% placebo) %>% pull(log10beta_mode)
+placebo_pi_param    <- oselt_ind_params %>% filter(id %in% placebo) %>% pull(log10p_mode)
+placebo_eta_param   <- oselt_ind_params %>% filter(id %in% placebo) %>% pull(log10eta_mode)
+placebo_phi_param   <- oselt_ind_params %>% filter(id %in% placebo) %>% pull(log10phi_mode)
+placebo_delta_param <- oselt_ind_params %>% filter(id %in% placebo) %>% pull(delta_mode)
+placebo_c_param     <- oselt_ind_params %>% filter(id %in% placebo) %>% pull(c_mode)
+placebo_gamma_param <- oselt_ind_params %>% filter(id %in% placebo) %>% pull(gamma_mode)
+placebo_theta_param <- oselt_ind_params %>% filter(id %in% placebo) %>% pull(theta_mode)
+placebo_r_param     <- oselt_ind_params %>% filter(id %in% placebo) %>% pull(r_mode)
+placebo_k_param     <- oselt_ind_params %>% filter(id %in% placebo) %>% pull(k_mode)
+placebo_E0_param    <- oselt_ind_params %>% filter(id %in% placebo) %>% pull(E0_mode)
+placebo_avgeps_param  <- oselt_ind_params %>% filter(id %in% placebo) %>% pull(Avgepsilon_mode)
+
+# treated parameter values
+treated_beta_param  <- oselt_ind_params %>% filter(id %in% oselt_treated) %>% pull(log10beta_mode)
+treated_pi_param    <- oselt_ind_params %>% filter(id %in% oselt_treated) %>% pull(log10p_mode)
+treated_eta_param   <- oselt_ind_params %>% filter(id %in% oselt_treated) %>% pull(log10eta_mode)
+treated_phi_param   <- oselt_ind_params %>% filter(id %in% oselt_treated) %>% pull(log10phi_mode)
+treated_delta_param <- oselt_ind_params %>% filter(id %in% oselt_treated) %>% pull(delta_mode)
+treated_c_param     <- oselt_ind_params %>% filter(id %in% oselt_treated) %>% pull(c_mode)
+treated_gamma_param <- oselt_ind_params %>% filter(id %in% oselt_treated) %>% pull(gamma_mode)
+treated_theta_param <- oselt_ind_params %>% filter(id %in% oselt_treated) %>% pull(theta_mode)
+treated_r_param     <- oselt_ind_params %>% filter(id %in% oselt_treated) %>% pull(r_mode)
+treated_k_param     <- oselt_ind_params %>% filter(id %in% oselt_treated) %>% pull(k_mode)
+treated_E0_param    <- oselt_ind_params %>% filter(id %in% oselt_treated) %>% pull(E0_mode)
+treated_avgeps_param  <- oselt_ind_params %>% filter(id %in% oselt_treated) %>% pull(Avgepsilon_mode)
+
+# Combine data into a single data frame
+oselt_param_data <- oselt_ind_params %>%
+  filter(id %in% c(placebo, oselt_treated)) %>%
+  transmute(
+    ID = id,
+    Treatment = if_else(id %in% oselt_treated, "Oseltamivir", "Placebo"),
+    beta = log10beta_mode,
+    pi = log10p_mode,
+    c = c_mode,
+    eta = log10eta_mode,
+    phi = log10phi_mode,
+    delta = delta_mode,
+    gamma = gamma_mode,
+    theta = theta_mode,
+    r = r_mode,
+    k = k_mode,
+    E0 = E0_mode,
+    Avg_eps = Avgepsilon_mode
+  )
+
+# Add a Group column
+oselt_param_data <- oselt_param_data %>%
+  mutate(Group = ifelse(ID %in% placebo, "Placebo", "Treated"))
+
+# Specify the actual names of the parameter columns; gamma is fixed here
+parameter_cols <- c(#"beta",              # very very small 
+                    "pi", 
+                    #"c",                 # fixed
+                    "gamma", 
+                    "eta", 
+                    "phi", 
+                    "delta",
+                    "theta", 
+                    "r",
+                    #"k",                 # fixed
+                    "E0",
+                    "Avg_eps"
+                    )
+
+# Reshape the data to long format
+oselt_long_data <- oselt_param_data %>%     # group the data by controllers (low) and non-controllers (high viral shedding) and their respective parameter values
+  pivot_longer(cols = all_of(parameter_cols), 
+               names_to = "Parameter", 
+               values_to = "Value")
+```
+
+
+## Wilcoxon rank-sum test
+Statistical test that provides a p-value: indicating the likelihood of the data being normally distributed (p-value > 0.05 --> data is not significantly different from a normal distribution; so data is consistent with a normal distribution -- null hypothesis is not rejected)
+Null-hypothesis: the sample comes from a normally distributed population
+
+## Using Mann-Whitney U-Test to determine the statistical significance of the parameters between low vs. high shedders
+```{r calculate Wilcoxon rank-sum test: placebo vs. treated}
+# fixed parameters: beta (infectiivty), c (viral clearance), gamma (transition to Ip)
+# subset the data for each parameter and each group
+beta_placebo<- subset(oselt_long_data,
+                          Parameter == "beta" & Group == "Placebo")$Value
+beta_treated <- subset(oselt_long_data,
+                          Parameter == "beta" & Group == "Treated")$Value
+
+# Perform Mann-Whitney U Test for Param1
+#test_beta <- wilcox.test(beta_placebo, beta_treated)
+
+# Print the result
+#print(test_beta)
+
+# Function to perform Mann-Whitney U Test for each parameter
+perform_mann_whitney_test <- function(parameter_name, data) {
+  placebo_values <- subset(data, Parameter == parameter_name & Group == "Placebo")$Value
+  treated_values <- subset(data, Parameter == parameter_name & Group == "Treated")$Value
+  test_result <- wilcox.test(placebo_values, treated_values)
+  return(test_result)
+}
+
+# Get unique parameters
+parameters <- unique(oselt_long_data$Parameter)
+
+all_treated_results <- data.frame(
+  parameters = character(),
+  p_value = numeric()
+)
+# Perform the test for all parameters and print results
+for (param in parameters) {
+  treated_test_result <- perform_mann_whitney_test(param, oselt_long_data)
+  cat("Mann-Whitney U Test for", param, "\n")
+  print(test_result)
+  cat("\n")
+  
+  all_treated_results <- rbind(all_treated_results, data.frame(
+    parameter = metrics[i],
+    p_value = treated_test_result$p.value
+  ))
+}
+
+all_treated_results$Significant <- all_treated_results$p_value < 0.05
+
+print(all_treated_results)
+## Resulting p-value < 0.05 means that based on this result,
+## we may conclude that the median values are distinct between these two (placebo vs treated) 
+```
+
+
+## Plotting with Individualized y-axes Labels
+```{r Individualized y-axes Box Plots}
+
+library(patchwork)
+# --- Labels --- #
+# --- y-axis labels for each parameter ----#
+y_label_1 <- c(expression(paste("Virus production (per day), ", p)),   #pi
+    expression(paste("Transition from eclipse phase (per day), ", gamma)),
+    expression(paste("Transition to refractory state (per day), ", eta)),          #eta
+    expression(paste("Reversion from refractory (per day), ", phi)),            #phi
+    expression(paste("Infected cell death rate (per day), ", delta)),          #delta
+    expression(paste("Effector cell amplification (per cell), ", theta)),     #theta
+    expression(paste("Effector cell threshold (Per cell), ", r)),              #r
+    expression(paste("Initial effector cell population (cells), ", E0)),       #E0
+    expression(paste("Average efficacy*, ", Avg_eps))               
+    )
+
+y_label <- c("Virus production (per day)",
+             "Transition from eclipse phase (per day)",
+             "Transition to refractory state (per day)", 
+             "Reversion from refractory state (per day)", 
+             "Infected cell death rate (per day)", 
+             "Effector cell amplification (per cell per day)", 
+             "Effector cell threshold (per cell)",
+             "Initial effector cell population (cells)",
+             "Average treatment efficacy"
+    )
+
+# --- Y-axis labels (Greek symbols only) --- #
+param_symbols  <- c(
+  expression(p),
+  expression(gamma),
+  expression(eta),
+  expression(phi),
+  expression(delta),
+  expression(theta),
+  expression(r),
+  expression(E[0]), 
+  expression(Avg_eps)
+)
+
+# --- Individual titles (words) --- #
+param_titles <- c(
+  expression(paste("(a) ", p)), 
+  expression(paste("(b) ", gamma)), 
+  expression(paste("(c) ", eta)), 
+  expression(paste("(d) ", phi)), 
+  expression(paste("(e) ", delta)), 
+  expression(paste("(f) ", theta)), 
+  expression(paste("(g) ", r)), 
+  expression(paste("(h) ", E[0])),
+  expression(paste("(i)", Avg[epsilon]))
+)
+
+
+# --- vector mapping parameter names to corresponding y-axis --- #
+  param_names     <- unique(oselt_long_data$Parameter)
+  # "pi"  "gamma"  "eta"   "phi"   "delta"  "theta"  "r"     "E0"   
+  param_y_labels  <- setNames(y_label, param_names)
+  param_sym_map   <- setNames(param_symbols, param_names)
+  param_title_map <- setNames(param_titles, param_names)
+
+# --- Wilcoxon rank-sum test: p-values for each parameter ---#
+  pvals <- oselt_long_data %>%
+    group_by(Parameter) %>%
+    summarize(p_value = wilcox.test(Value ~ Group)$p.value) %>%
+    mutate(label = case_when(
+      p_value < 0.005 ~ paste0("p < 0.005"),             # p-value less than 0.005 display 
+      p_value < 0.01  ~ paste0("p = ", sprintf("%.2f", p_value)),
+       TRUE           ~ paste0("p = ", sprintf("%.2f", p_value)) # two decimal places
+  ))
+
+# --- Labeling p-value --- #
+label_positions <- oselt_long_data %>%
+  group_by(Parameter) %>%
+  summarize(y_pos = max(Value, na.rm = TRUE) * 1.1) %>%
+  left_join(pvals, by = "Parameter") %>%            # labeling according to parameter
+  mutate(x = 1.5)                                   # midpoint between the two groups 
+
+# --- Create individual plots for each parameter ---- #
+ oselt_plot_list <- lapply(param_names, function(param) {
+  
+  # Subset data
+  data_subset <- oselt_long_data %>% filter(Parameter == param)
+  label_subset <- label_positions %>% filter(Parameter == param)
+  label_r <- label_positions %>% filter(Parameter == "r")
+  
+ # Modify only plot "(G) r" to eliminate outliers so whitespace is minimized
+  if (param == "r") {
+
+  data_jitter <- data_subset %>%
+    group_by(Group) %>%
+    filter(
+      between(
+        Value,
+        quantile(Value, 0.25) - 1.5 * IQR(Value),
+        quantile(Value, 0.75) + 1.5 * IQR(Value)
+      )
+    ) %>%
+    ungroup()
+
+    ymax <- max(data_jitter$Value, na.rm = TRUE)
+    ymin <- min(data_jitter$Value, na.rm = TRUE)
+    yrange <- ymax - ymin
+      
+    print(label_subset)
+      
+    rng <- range(data_subset$Value, na.rm = TRUE)
+    pad <- diff(rng) * 0.1
+
+    label_subset <- label_subset %>% 
+    mutate(x = 1.5,
+    y_pos = ymax  + 0.15 * yrange    
+    )
+    
+} else {
+
+  data_jitter <- data_subset
+
+}
+  
+  # Create plot
+  p <- ggplot(data_subset, aes(x = Group, y = Value, fill = Group)) + 
+    geom_boxplot(outlier.shape = NA, alpha = 0.7, width = 0.6) +
+ 
+    #--- individual observations in gray ---#
+    geom_jitter(data = data_jitter, 
+                width = 0.15, 
+                alpha = 0.4, 
+                size = 2,
+                color = "gray70") +
+    
+    #--- Median point ---#
+    stat_summary(fun = median, geom = "point",
+                 shape = 23, size = 3, color = "red4", fill = "red4", stroke = 1) +
+    
+    #### comment out below to remove labelings ####
+    #--- Labeling median value ---#
+    stat_summary(fun = median, geom = "text",
+                 aes(label = sprintf("%.2e", after_stat(y))),
+                 vjust = -1, color = "black", size = 5, fontface = "bold") +
+    
+    #--- Labeling p-value (same font size as median value) ---#
+    geom_text(data = label_subset,
+              aes(x = x, y = y_pos, label = label),
+              inherit.aes = FALSE,
+              size = 6, 
+              #fontface = "bold", 
+              color = "#349") +
+    
+    # color scheme
+    scale_fill_manual(values = c("Placebo" = "blue3",
+                                "Treated" = "darkorange"
+                 )) +
+    
+    # Labels
+    labs(title = param_title_map[param], #param,  # Parameter name as panel title
+         x = NULL,
+         y = param_y_labels[param]   #param_sym_map[param] #Custom y-axis label for each!
+         ) +
+    
+    # Themes
+    theme_minimal(base_size = 12) +
+  theme(
+      plot.title = element_text(size = 12, face = "bold", hjust = 0),  # hjust = 0 (left aligned), 0.5 (centered), 1 (right)
+      panel.grid.major.x = element_blank(),
+      panel.grid.minor = element_blank(),
+      panel.border = element_rect(color = "gray80", fill = NA, linewidth = 0.5),
+      axis.text.x = element_text(size = 12),
+      axis.text.y = element_text(size = 12),
+      aspect.ratio = 1,         # Makes each panel square (height = width)
+      #axis.title.y = element_text(size = 15, face = "bold"),
+      legend.position = "none"
+    )
+  
+  # Modify only plot "(E) delta" to eliminate whitespace
+    if (param == "delta") {
+      rng <- range(data_subset$Value, na.rm = TRUE)
+      pad <- diff(rng) * 0.1
+      
+      p <- p + coord_cartesian(
+        ylim = c(rng[1] - pad,
+                 rng[2] + pad)
+        ) 
+    }
+  
+  # Modify only plot "(G) r" to eliminate whitespace
+    if (param == "r") {
+      p <- p + coord_cartesian(
+        ylim = c(
+          #rng[1] - pad, 
+          #rng[2] + pad
+          ymin - 0.1 * yrange,
+          ymax + 0.15 * yrange
+          )
+      )
+    }
+  # Modify only plot "(I) Avg_eps" to eliminate whitespace
+  if (param == "epsilon") {
+      rng <- range(data_subset$Value, na.rm = TRUE)
+      pad <- diff(rng) * 0.1
+      
+      p <- p + coord_cartesian(
+        ylim = c(
+          #rng[1] - pad, 
+          #rng[2] + pad
+          ymin - 0.1 * yrange,
+          ymax + 0.15 * yrange
+          )
+      )
+    }
+
+  p
+  
+  }
+)
+
+# --- Combine all plots --- #
+combined_oselt_boxplots <- wrap_plots(oselt_plot_list, ncol = 3) 
+  #+
+  #plot_annotation(
+  #  title = "Estimated Parameter Distributions: Low vs High Shedders",
+  #  theme = theme(plot.title = element_text(size = 20, hjust = 0.5, face = "bold"))
+  #)
+
+print(combined_oselt_boxplots)
+```
+
+```{r Save boxplots}
+Figure_dir <- Sys.getenv("FLU_FIGURE_DIR", unset = "./figures")
+ggsave(file.path(FIGURE_DIR, "combined_oselt_boxplots.png"), 
+      combined_oselt_boxplots, 
+       width = 16, 
+       height = 12, 
+       dpi = 500
+      )
+
+```
+
